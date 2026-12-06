@@ -168,7 +168,7 @@ func main() {
 	rememberUnclassified(st)
 	warnUnclassified(st)
 
-	s := mcp.NewServer(&mcp.Implementation{Name: "grimoire", Version: "0.3.2"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "grimoire", Version: "0.4.0"}, nil)
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_index",
