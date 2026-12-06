@@ -1,0 +1,3 @@
+# 문서 사이트 도구 버전. CI(.github/workflows/docs-site.yml)의 node-version 과 같이 올린다
+[tools]
+node = "24.18.0"

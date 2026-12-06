@@ -20,3 +20,8 @@ docs/.omc/
 
 # OS
 .DS_Store
+
+# 문서 사이트 (site/) 빌드 산출물
+/site/node_modules/
+/site/build/
+/site/.docusaurus/

@@ -1,0 +1,27 @@
+/* Grimoire 문서 사이트 테마. 기본 Infima 변수만 덮어쓴다 */
+:root {
+  --ifm-color-primary: #4b3f8f;
+  --ifm-color-primary-dark: #443981;
+  --ifm-color-primary-darker: #40357a;
+  --ifm-color-primary-darkest: #342c64;
+  --ifm-color-primary-light: #52459d;
+  --ifm-color-primary-lighter: #564aa4;
+  --ifm-color-primary-lightest: #6457b4;
+  --ifm-code-font-size: 95%;
+}
+
+[data-theme='dark'] {
+  --ifm-color-primary: #a99cf0;
+  --ifm-color-primary-dark: #9584ec;
+  --ifm-color-primary-darker: #8b78ea;
+  --ifm-color-primary-darkest: #6c54e3;
+  --ifm-color-primary-light: #bdb4f4;
+  --ifm-color-primary-lighter: #c7c0f6;
+  --ifm-color-primary-lightest: #e6e2fb;
+}
+
+/* 넓은 표가 본문을 밀어내지 않게 */
+.markdown table {
+  display: block;
+  overflow-x: auto;
+}

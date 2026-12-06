@@ -1,0 +1,85 @@
+# 문서 사이트 빌드·배포. README.md 와 docs/ 를 Docusaurus(site/)로 빌드해
+# GitHub Pages 프로젝트 사이트(https://alanhakhyeonsong.github.io/grimoire/)로 올린다.
+#
+# - PR: 비밀값 검사와 빌드만 한다. 배포하지 않는다. 공개 저장소라 pull_request_target 은 쓰지 않는다.
+# - main push: 검사, 빌드, 배포.
+# - 사용자 도메인을 쓰지 않는다. Pages 의 Source 는 저장소 Settings > Pages 에서 "GitHub Actions" 로 둔다.
+# - Go 코드만 바뀐 push 는 paths 필터로 건너뛴다.
+name: docs-site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "README.md"
+      - "docs/**"
+      - "site/**"
+      - ".github/workflows/docs-site.yml"
+  pull_request:
+    paths:
+      - "README.md"
+      - "docs/**"
+      - "site/**"
+      - ".github/workflows/docs-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-site-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 페이지별 마지막 수정일 (showLastUpdateTime)
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.18.0" # site/mise.toml 과 같이 올린다
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: 비밀값 검사 (사이트로 공개되는 원고와 사이트 소스만)
+        working-directory: .
+        # gitleaks dir 는 경로를 하나만 받는다. 공개 대상만 임시 디렉토리에 모아 검사한다
+        run: |
+          scan="$RUNNER_TEMP/docs-scan"
+          mkdir -p "$scan/site"
+          cp -R README.md docs "$scan/"
+          cp -R site/src site/static site/docusaurus.config.ts site/sidebars.ts "$scan/site/"
+          docker run --rm -v "$scan:/scan:ro" zricethezav/gitleaks:v8.30.1 \
+            dir /scan --redact --no-banner --exit-code 1
+
+      - run: npm ci --no-audit --no-fund
+
+      - name: 빌드 (깨진 링크·앵커는 실패)
+        run: npm run build
+
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          path: site/build
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
