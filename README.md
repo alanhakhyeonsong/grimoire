@@ -2,6 +2,8 @@
 
 개인 지식베이스(Personal Knowledge Base) MCP 서버.
 
+> 문서 사이트: https://alanhakhyeonsong.github.io/grimoire/ (이 README 와 `docs/` 를 그대로 빌드한다)
+
 Andrej Karpathy의 LLM Wiki 방식을 차용해, 마크다운 KB를 single source of truth로 둔 채 Claude Code가 반복 설명 없이 맥락을 끌어다 쓰고(RAG-lite), 분류 규약에 맞춰 산출물을 써넣게 한다. 임베딩을 쓰지 않으며, config 주도로 환경이 다른 사용자도 확장 가능하다.
 
 ## 왜 만드는가
