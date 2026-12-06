@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/alanhakhyeonsong/grimoire/internal/frontmatter"
 	_ "modernc.org/sqlite"
@@ -26,12 +29,35 @@ type IndexEntry struct {
 }
 
 // SearchHit 는 search 결과 1건이다.
+// Summary·Snippet·Bytes 는 호출자가 read_note 없이 "맞는 문서인가"와
+// "전문을 읽을 만한 크기인가"를 판단하게 하는 신호다.
+// Bytes 는 frontmatter 를 뺀 본문 크기라 파일 크기보다 조금 작다.
 type SearchHit struct {
-	Path  string `json:"path"`
-	Title string `json:"title"`
-	Type  string `json:"type"`
-	Date  string `json:"date,omitempty"`
+	Path    string `json:"path"`
+	Title   string `json:"title"`
+	Type    string `json:"type"`
+	Date    string `json:"date,omitempty"`
+	Summary string `json:"summary,omitempty"`
+	Snippet string `json:"snippet,omitempty"`
+	Bytes   int    `json:"bytes"`
 }
+
+// 검색 모드. 모든 토큰을 포함하는 AND 결과가 없을 때만 OR 로 한 번 더 찾는다.
+const (
+	SearchModeAnd        = "and"
+	SearchModeOrFallback = "or-fallback"
+)
+
+// 검색 랭킹·스니펫 상수.
+const (
+	// bm25 컬럼 가중치: path(UNINDEXED), title, tags, body 순.
+	// 제목·태그 일치를 본문 일치보다 앞세워 첫 결과 적중률을 높인다.
+	bm25Weights = "0, 10, 5, 1"
+	// snippet 토큰 수. 판단에 충분하면서 결과 1건당 토큰을 작게 유지한다.
+	snippetTokens = 16
+	// 이보다 짧은 토큰(rune 기준)은 prefix 검색하지 않는다(잡음 억제).
+	minPrefixRunes = 2
+)
 
 // TypeCount 는 type 별 집계다.
 type TypeCount struct {
@@ -309,36 +335,80 @@ func (d *DB) GetIndex(typ, domain, dir string, limit int) ([]IndexEntry, error) 
 // sanitizeFTSQuery 는 사용자 입력을 안전한 FTS5 MATCH 식으로 변환한다.
 // 각 공백 구분 토큰을 큰따옴표로 감싼 phrase 로 처리해(내부 " 는 이중화)
 // *, :, -, ^, (), AND/OR/NOT 등 FTS5 문법 특수문자의 의미를 무력화한다.
-// 토큰들은 공백으로 join 되어 FTS5 의 암묵 AND 로 결합된다.
 // SQL 인젝션은 파라미터 바인딩(?)이 막고, 본 함수는 FTS5 문법 에러를 막는다.
-func sanitizeFTSQuery(query string) string {
+//
+// 문자·숫자를 포함하고 minPrefixRunes 이상인 토큰은 phrase 뒤에 * 를 붙여
+// prefix 검색한다. unicode61 토크나이저는 한국어 조사를 떼지 않아 본문의
+// "배포를" 은 "배포" 와 일치하지 않기 때문이다. "배포"* 는 일치한다.
+// orJoin 이 false 면 토큰을 공백(FTS5 암묵 AND)으로, true 면 OR 로 잇는다.
+func sanitizeFTSQuery(query string, orJoin bool) string {
 	fields := strings.Fields(query)
-	quoted := make([]string, 0, len(fields))
+	terms := make([]string, 0, len(fields))
 	for _, f := range fields {
-		quoted = append(quoted, `"`+strings.ReplaceAll(f, `"`, `""`)+`"`)
+		term := `"` + strings.ReplaceAll(f, `"`, `""`) + `"`
+		if utf8.RuneCountInString(f) >= minPrefixRunes && hasWordRune(f) {
+			term += "*"
+		}
+		terms = append(terms, term)
 	}
-	return strings.Join(quoted, " ")
+	sep := " "
+	if orJoin {
+		sep = " OR "
+	}
+	return strings.Join(terms, sep)
 }
 
-// Search 는 FTS5 검색을 수행한다(tags/dir 추가 필터).
-func (d *DB) Search(query string, tags []string, dir string, limit int) ([]SearchHit, error) {
-	match := sanitizeFTSQuery(query)
-	if match == "" {
-		return nil, nil // 유효 토큰 없음(공백/특수문자뿐) → 빈 결과
+// hasWordRune 은 토큰에 문자·숫자가 하나라도 있는지 본다.
+// 기호뿐인 토큰은 토크나이저가 지워 빈 phrase 가 되므로 prefix 를 붙이지 않는다.
+func hasWordRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return true
+		}
 	}
-	q := `SELECT n.path,n.title,n.type,n.date
+	return false
+}
+
+// Search 는 FTS5 검색을 수행한다(tags/dir 추가 필터). 모드가 필요 없는 호출자용.
+func (d *DB) Search(query string, tags []string, dir string, limit int) ([]SearchHit, error) {
+	hits, _, err := d.SearchWithMode(query, tags, dir, limit)
+	return hits, err
+}
+
+// SearchWithMode 는 AND 로 먼저 찾고, 결과가 0건이며 토큰이 2개 이상이면
+// OR 로 한 번 더 찾는다. 두 번째 결과에는 SearchModeOrFallback 을 돌려줘
+// 호출자가 "모든 단어를 포함하지는 않는 결과"임을 알 수 있게 한다.
+func (d *DB) SearchWithMode(query string, tags []string, dir string, limit int) ([]SearchHit, string, error) {
+	and := sanitizeFTSQuery(query, false)
+	if and == "" {
+		return nil, SearchModeAnd, nil // 유효 토큰 없음(공백/특수문자뿐) → 빈 결과
+	}
+	hits, err := d.searchFTS(and, tags, dir, limit)
+	if err != nil || len(hits) > 0 || len(strings.Fields(query)) < 2 {
+		return hits, SearchModeAnd, err
+	}
+	hits, err = d.searchFTS(sanitizeFTSQuery(query, true), tags, dir, limit)
+	return hits, SearchModeOrFallback, err
+}
+
+// searchFTS 는 완성된 MATCH 식으로 검색한다.
+func (d *DB) searchFTS(match string, tags []string, dir string, limit int) ([]SearchHit, error) {
+	q := `SELECT n.path, n.title, n.type, n.date, COALESCE(n.summary, ''),
+	             snippet(notes_fts, 3, '«', '»', '…', ` + strconv.Itoa(snippetTokens) + `),
+	             length(CAST(f.body AS BLOB))
 	      FROM notes_fts f JOIN notes n ON n.path = f.path
 	      WHERE notes_fts MATCH ?`
 	args := []any{match}
 	for _, t := range tags {
-		q += ` AND n.tags LIKE ?`
-		args = append(args, "%"+t+"%")
+		// 쉼표 경계로 정확히 비교한다. 부분 일치면 "sre" 가 "sre-guides" 에도 걸린다.
+		q += ` AND (',' || n.tags || ',') LIKE ?`
+		args = append(args, "%,"+t+",%")
 	}
 	if dir != "" {
 		q += ` AND n.path LIKE ?`
 		args = append(args, dir+"/%")
 	}
-	q += ` ORDER BY rank LIMIT ?`
+	q += ` ORDER BY bm25(notes_fts, ` + bm25Weights + `) LIMIT ?`
 	args = append(args, limit)
 
 	rows, err := d.sql.Query(q, args...)
@@ -350,7 +420,7 @@ func (d *DB) Search(query string, tags []string, dir string, limit int) ([]Searc
 	var out []SearchHit
 	for rows.Next() {
 		var h SearchHit
-		if err := rows.Scan(&h.Path, &h.Title, &h.Type, &h.Date); err != nil {
+		if err := rows.Scan(&h.Path, &h.Title, &h.Type, &h.Date, &h.Summary, &h.Snippet, &h.Bytes); err != nil {
 			return nil, err
 		}
 		out = append(out, h)

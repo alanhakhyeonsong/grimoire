@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"github.com/alanhakhyeonsong/grimoire/internal/compiler"
 	"github.com/alanhakhyeonsong/grimoire/internal/config"
 	"github.com/alanhakhyeonsong/grimoire/internal/contextsig"
+	"github.com/alanhakhyeonsong/grimoire/internal/excerpt"
 	"github.com/alanhakhyeonsong/grimoire/internal/frontmatter"
 	"github.com/alanhakhyeonsong/grimoire/internal/index"
 	"github.com/alanhakhyeonsong/grimoire/internal/ollama"
@@ -32,6 +34,13 @@ import (
 
 // writeMu 는 write_note 의 파일·인덱스 갱신을 직렬화한다.
 var writeMu sync.Mutex
+
+// readMaxBytes 를 넘는 노트를 범위 지정 없이 읽으면 전문 대신 목차와 앞부분을 준다.
+// ~/memo 기준 노트 크기 중앙값(약 12KB)에 맞춰, 절반가량은 지금처럼 한 번에 전문을 받는다.
+const readMaxBytes = 12 * 1024
+
+// runbookListLimit 는 get_runbook 의 기본 후보 목록 수다.
+const runbookListLimit = 20
 
 type getIndexInput struct {
 	Type   string `json:"type,omitempty" jsonschema:"필터: 문서 타입(analysis, guide, runbook, log 등)"`
@@ -48,7 +57,11 @@ type searchInput struct {
 }
 
 type readNoteInput struct {
-	Path string `json:"path" jsonschema:"KB 루트 기준 상대경로(예: sre-guides/dev-sre-install-guide.md)"`
+	Path    string `json:"path" jsonschema:"KB 루트 기준 상대경로(예: sre-guides/dev-sre-install-guide.md)"`
+	Section string `json:"section,omitempty" jsonschema:"이 헤딩의 절만 읽는다(헤딩 텍스트, 부분 일치 허용). 하위 헤딩 포함"`
+	Offset  int    `json:"offset,omitempty" jsonschema:"시작 줄(1부터). 목차의 L 번호를 그대로 쓴다"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"읽을 줄 수(offset 만 주면 200)"`
+	Full    bool   `json:"full,omitempty" jsonschema:"크기와 상관없이 전문을 읽는다. 큰 노트는 컨텍스트를 크게 차지하니 꼭 필요할 때만"`
 }
 
 type linksInput struct {
@@ -70,8 +83,11 @@ type getContextInput struct {
 }
 
 type getRunbookInput struct {
-	Name  string `json:"name,omitempty" jsonschema:"런북 이름/키워드(title·path·tags 매칭). 생략 시 전체 런북 목록만 반환"`
-	Limit int    `json:"limit,omitempty" jsonschema:"최대 결과 수(기본 20)"`
+	Name    string `json:"name,omitempty" jsonschema:"런북 이름/키워드(title·path·tags 매칭). 생략 시 전체 런북 목록만 반환"`
+	Section string `json:"section,omitempty" jsonschema:"런북에서 이 헤딩의 절만 읽는다"`
+	Offset  int    `json:"offset,omitempty" jsonschema:"시작 줄(1부터). 목차의 L 번호를 그대로 쓴다"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"name 이 없으면 목록 최대 수(기본 20), name 이 있으면 읽을 줄 수(offset 과 함께)"`
+	Full    bool   `json:"full,omitempty" jsonschema:"크기와 상관없이 런북 전문을 읽는다"`
 }
 
 type newStudyInput struct {
@@ -106,13 +122,23 @@ type writeNoteInput struct {
 	Overwrite bool     `json:"overwrite,omitempty" jsonschema:"기존 파일 덮어쓰기 허용(기본 false)"`
 }
 
+// textResult 는 v 를 JSON 텍스트로 돌려준다. HTML 이스케이프를 끈다.
+// 켜 두면 <, >, & 가 \u003c 같은 6자로 바뀌어 Mermaid·제네릭 표기가 부풀어 오른다.
 func textResult(v any) (*mcp.CallToolResult, any, error) {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
 		return nil, nil, err
 	}
+	return plainResult(strings.TrimRight(buf.String(), "\n"))
+}
+
+// plainResult 는 본문을 JSON 으로 감싸지 않고 그대로 돌려준다(read_note·get_runbook).
+func plainResult(text string) (*mcp.CallToolResult, any, error) {
 	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
 	}, nil, nil
 }
 
@@ -161,7 +187,7 @@ func main() {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "search",
-		Description: "KB 전문검색(FTS5 키워드 + 태그/디렉토리 필터). 차단 경로는 제외됨.",
+		Description: "KB 전문검색(FTS5 키워드 + 태그/디렉토리 필터). 단어는 앞부분 일치라 조사가 붙어도 찾는다. 모든 단어를 포함하는 결과가 없으면 OR 로 다시 찾아 mode:or-fallback 을 붙인다. 결과의 summary·snippet 으로 맞는 문서인지, bytes(frontmatter 를 뺀 본문 크기)로 전문을 읽을지 판단하라. 차단 경로는 제외됨.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
 		if strings.TrimSpace(in.Query) == "" {
 			return nil, nil, fmt.Errorf("query 가 비어 있습니다")
@@ -170,16 +196,21 @@ func main() {
 		if limit <= 0 {
 			limit = 5
 		}
-		hits, err := db.Search(in.Query, in.Tags, in.Dir, limit)
+		hits, mode, err := db.SearchWithMode(in.Query, in.Tags, in.Dir, limit)
 		if err != nil {
 			return nil, nil, err
 		}
-		return textResult(withUnclassified(map[string]any{"count": len(hits), "hits": hits}))
+		out := map[string]any{"count": len(hits), "hits": hits}
+		if mode == index.SearchModeOrFallback {
+			out["mode"] = mode
+			out["note"] = "모든 단어를 포함한 결과가 없어 일부 단어만 일치하는 결과입니다."
+		}
+		return textResult(withUnclassified(out))
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "read_note",
-		Description: "노트 본문 읽기(경로 명시 단건). 차단 경로도 명시 지목 시 허용되나 사적 자료 경고가 붙는다.",
+		Description: "노트 본문 읽기(경로 명시 단건). 12KB 를 넘는 노트는 범위를 주지 않으면 목차(L 줄번호)와 앞부분만 준다. section(헤딩) 또는 offset/limit 으로 필요한 부분만 읽고, full:true 는 전문이 꼭 필요할 때만 쓴다. 차단 경로도 명시 지목 시 허용되나 사적 자료 경고가 붙는다.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in readNoteInput) (*mcp.CallToolResult, any, error) {
 		rel := filepath.ToSlash(filepath.Clean(in.Path))
 		if strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
@@ -198,11 +229,14 @@ func main() {
 		if isPrivate && !c.Boundary.SingleReadAllowedInPrivate {
 			return nil, nil, fmt.Errorf("차단 경로입니다(읽기 비허용): %s", rel)
 		}
-		result := map[string]any{"path": rel, "content": string(data)}
+		warning := ""
 		if isPrivate {
-			result["warning"] = "이 문서는 지식베이스에서 제외된 사적 자료입니다. 다른 작업의 판단 근거로 사용하지 마세요."
+			warning = "이 문서는 지식베이스에서 제외된 사적 자료입니다. 다른 작업의 판단 근거로 사용하지 마세요."
 		}
-		return textResult(result)
+		view := excerpt.Build(string(data), excerpt.Request{
+			Section: in.Section, Offset: in.Offset, Limit: in.Limit, Full: in.Full,
+		}, readMaxBytes)
+		return plainResult(excerpt.Render(view, [][2]string{{"path", rel}, {"warning", warning}}))
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
@@ -245,11 +279,12 @@ func main() {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_runbook",
-		Description: "반복 작업 절차(type:runbook) 반환. name 지정 시 가장 잘 맞는 런북 본문을 바로 반환(배포·클러스터 접속 등), 생략 시 전체 런북 목록. 차단 경로는 제외.",
+		Description: "반복 작업 절차(type:runbook) 반환. name 지정 시 가장 잘 맞는 런북 본문을 바로 반환(배포·클러스터 접속 등), 생략 시 전체 런북 목록. 12KB 를 넘는 런북은 목차와 앞부분만 주니 section 또는 offset/limit 으로 필요한 부분을 읽는다. 차단 경로는 제외.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in getRunbookInput) (*mcp.CallToolResult, any, error) {
-		limit := in.Limit
-		if limit <= 0 {
-			limit = 20
+		// name 이 있으면 limit 은 본문 줄 수다. 후보 목록 수는 기본값으로 고정한다.
+		limit := runbookListLimit
+		if in.Name == "" && in.Limit > 0 {
+			limit = in.Limit
 		}
 		list, err := db.Runbooks(in.Name, limit)
 		if err != nil {
@@ -281,10 +316,12 @@ func main() {
 				others = append(others, e.Path)
 			}
 		}
-		return textResult(map[string]any{
-			"matched": best.Path, "title": best.Title, "content": string(data),
-			"others": others,
-		})
+		view := excerpt.Build(string(data), excerpt.Request{
+			Section: in.Section, Offset: in.Offset, Limit: in.Limit, Full: in.Full,
+		}, readMaxBytes)
+		return plainResult(excerpt.Render(view, [][2]string{
+			{"matched", best.Path}, {"title", best.Title}, {"others", strings.Join(others, ", ")},
+		}))
 	})
 
 	mcp.AddTool(s, &mcp.Tool{

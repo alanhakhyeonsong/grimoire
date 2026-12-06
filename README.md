@@ -137,12 +137,12 @@ config **파일** 경로는 CLI 인자 또는 `GRIMOIRE_CONFIG` 환경변수로 
 | 툴 | 기능 | 차단경로 |
 |---|---|---|
 | `get_index` | 목차(제목·태그·요약·경로) 라우팅용 | 제외 |
-| `search` | FTS5 키워드 + 태그/디렉토리 필터 | 제외 |
-| `read_note` | 본문 읽기 | 명시 단건만 허용 |
+| `search` | FTS5 키워드(앞부분 일치, 0건이면 OR 재시도) + 태그/디렉토리 필터. 결과에 요약·스니펫·크기 | 제외 |
+| `read_note` | 본문 읽기. 12KB 초과는 목차+앞부분, `section`·`offset/limit`·`full` 로 범위 지정 | 명시 단건만 허용 |
 | `links` | `[[링크]]` 그래프(outgoing/incoming) | 제외 |
 | `write_note` | 분류규약 적용 저장(역매핑·frontmatter·atomic·redact) | 쓰기 허용 |
 | `get_context` | cwd→project 역추론 + 관련 런북·노트 후보 | 제외 |
-| `get_runbook` | 반복 절차(`type:runbook`) 반환 | 제외 |
+| `get_runbook` | 반복 절차(`type:runbook`) 반환. 큰 런북은 목차+앞부분, `section` 지원 | 제외 |
 | `lint` | 건강검진(frontmatter 결손/dangling link/미분류 누락), Ollama 불필요 | 제외 |
 | `suggest_frontmatter` | Ollama frontmatter 백필 제안(apply 시 누락 키만 기록) | 제외/거부 |
 | `new_study` | 학습노트 스캐폴딩(자료 종류별 README + notes/ + deep-dive/) | 쓰기 허용 |
@@ -159,6 +159,13 @@ config **파일** 경로는 CLI 인자 또는 `GRIMOIRE_CONFIG` 환경변수로 
 "sre 가이드 중에 dev 클러스터 설치 절차 찾아서 요약해줘"
   → search({query:"dev 클러스터 설치", dir:"sre-guides"}) → read_note(...)
 ```
+
+토큰을 아끼는 장치 (v0.4.0):
+
+- **검색은 단어 앞부분 일치다.** 한국어는 조사가 붙어 있어 본문의 "배포를" 이 "배포" 와 단어 전체로는 일치하지 않는다. 모든 단어를 포함하는 결과가 없으면 OR 로 한 번 더 찾고 `mode: "or-fallback"` 을 붙인다.
+- **검색 결과만으로 고를 수 있다.** 각 결과에 `summary`, 일치 부분을 `«»` 로 표시한 `snippet`, 본문 크기 `bytes` 가 붙는다. 순위는 제목 > 태그 > 본문 가중치(bm25)다.
+- **큰 노트는 목차부터 준다.** 12KB 를 넘는 노트를 범위 없이 읽으면 헤딩 목록(`L<줄번호>`)과 앞부분만 돌려준다. 이어서 `read_note({path, section:"롤백"})` 처럼 필요한 절만 읽거나 `offset`/`limit` 으로 줄 범위를 읽는다. 전문이 꼭 필요하면 `full:true`.
+- **본문은 JSON 으로 감싸지 않는다.** `read_note`·`get_runbook` 은 짧은 머리말(`path`, `view`, `note`, `outline`) 뒤에 원문을 그대로 싣는다. 줄바꿈·따옴표·`-->` 가 이스케이프로 부풀지 않는다.
 
 ### 2) 산출물 저장 (write_note)
 
